@@ -1,0 +1,1162 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5d927a2..25e204a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -972,6 +972,9 @@ list(APPEND SOURCES
+   internet/lastfm/lastfmsettingspage.cpp
+   internet/lastfm/lastfmws.cpp
+   internet/lastfm/lastfmxmlquery.cpp
++  internet/listenbrainz/listenbrainzscrobblecache.cpp
++  internet/listenbrainz/listenbrainzservice.cpp
++  internet/listenbrainz/listenbrainzsettingspage.cpp
+   songinfo/lastfmtrackinfoprovider.cpp
+   songinfo/tagwidget.cpp
+ )
+@@ -979,11 +982,14 @@ list(APPEND HEADERS
+   covers/lastfmcoverprovider.h
+   internet/lastfm/lastfmservice.h
+   internet/lastfm/lastfmsettingspage.h
++  internet/listenbrainz/listenbrainzservice.h
++  internet/listenbrainz/listenbrainzsettingspage.h
+   songinfo/lastfmtrackinfoprovider.h
+   songinfo/tagwidget.h
+ )
+ list(APPEND UI
+   internet/lastfm/lastfmsettingspage.ui
++  internet/listenbrainz/listenbrainzsettingspage.ui
+ )
+ 
+ # Platform specific - OS X
+diff --git a/src/core/application.cpp b/src/core/application.cpp
+index e5d2828..18b4362 100644
+--- a/src/core/application.cpp
++++ b/src/core/application.cpp
+@@ -47,6 +47,7 @@
+ #include "internet/core/internetmodel.h"
+ #include "internet/core/scrobbler.h"
+ #include "internet/lastfm/lastfmservice.h"
++#include "internet/listenbrainz/listenbrainzservice.h"
+ #include "internet/podcasts/gpoddersync.h"
+ #include "internet/podcasts/podcastbackend.h"
+ #include "internet/podcasts/podcastdeleter.h"
+@@ -178,7 +179,8 @@ class ApplicationImpl {
+           if (!router) return nullptr;
+           return new RendererRegistry(app, router);
+         }),
+-        scrobbler_([=]() { return new LastFMService(app, app); }) {
++        scrobbler_([=]() { return new LastFMService(app, app); }),
++        listenbrainz_([=]() { return new ListenBrainzService(app, app); }) {
+   }
+ 
+   QTimer settings_timer_;
+@@ -213,6 +215,7 @@ class ApplicationImpl {
+   // After the Player, so it's deleted first: its outputs are the router's.
+   Lazy<RendererRegistry> renderer_registry_;
+   Lazy<Scrobbler> scrobbler_;
++  Lazy<ListenBrainzService> listenbrainz_;
+ };
+ 
+ Application::Application(QObject* parent)
+@@ -438,6 +441,9 @@ PodcastUpdater* Application::podcast_updater() const {
+   return p_->podcast_updater_.get();
+ }
+ 
++ListenBrainzService* Application::listenbrainz() const {
++  return p_->listenbrainz_.get();
++}
+ Scrobbler* Application::scrobbler() const { return p_->scrobbler_.get(); }
+ 
+ SleepInhibitor* Application::sleep_inhibitor() const {
+diff --git a/src/core/application.h b/src/core/application.h
+index 36dbcd7..ecdd79d 100644
+--- a/src/core/application.h
++++ b/src/core/application.h
+@@ -43,6 +43,7 @@ class InternetModel;
+ class Library;
+ class LibraryBackend;
+ class LibraryModel;
++class ListenBrainzService;
+ class MoodbarController;
+ class MoodbarLoader;
+ class NetworkRemote;
+@@ -96,6 +97,7 @@ class Application : public QObject {
+   LibraryBackend* library_backend() const;
+   LibraryDirectoryModel* directory_model() const;
+   LibraryModel* library_model() const;
++  ListenBrainzService* listenbrainz() const;
+   MoodbarController* moodbar_controller() const;
+   MoodbarLoader* moodbar_loader() const;
+   NetworkRemoteHelper* network_remote_helper() const;
+diff --git a/src/core/player.cpp b/src/core/player.cpp
+index 783ef9c..f80c25a 100644
+--- a/src/core/player.cpp
++++ b/src/core/player.cpp
+@@ -43,6 +43,7 @@
+ #include "engines/enginerouter.h"
+ #include "engines/gstengine.h"
+ #include "internet/lastfm/lastfmservice.h"
++#include "internet/listenbrainz/listenbrainzservice.h"
+ #include "library/librarybackend.h"
+ #include "playlist/playlist.h"
+ #include "playlist/playlistitem.h"
+@@ -65,6 +66,7 @@ Player::Player(Application* app, QObject* parent)
+     : PlayerInterface(parent),
+       app_(app),
+       lastfm_(nullptr),
++      listenbrainz_(nullptr),
+       engine_(CreateEngine(app_)),
+       stream_change_type_(Engine::First),
+       last_state_(Engine::Empty),
+@@ -133,6 +135,7 @@ void Player::Init() {
+   ReloadSettings();
+ 
+   lastfm_ = app_->scrobbler();
++  listenbrainz_ = app_->listenbrainz();
+ }
+ 
+ void Player::ReloadSettings() {
+@@ -439,6 +442,7 @@ void Player::RestartOrPrevious() {
+ 
+ void Player::Stop(bool stop_after) {
+   lastfm_->Scrobble();
++  listenbrainz_->Scrobble();
+ 
+   engine_->Stop(stop_after);
+   app_->playlist_manager()->active()->set_current_row(-1);
+@@ -607,6 +611,8 @@ void Player::PlayAt(int index, Engine::TrackChangeFlags change,
+ 
+     if (lastfm_->IsScrobblingEnabled())
+       lastfm_->NowPlaying(current_item_->Metadata());
++    if (listenbrainz_->IsScrobblingEnabled())
++      listenbrainz_->NowPlaying(current_item_->Metadata());
+   }
+ }
+ 
+@@ -617,6 +623,8 @@ void Player::CurrentMetadataChanged(const Song& metadata) {
+ 
+   lastfm_->Scrobble();
+   lastfm_->NowPlaying(metadata);
++  listenbrainz_->Scrobble();
++  listenbrainz_->NowPlaying(metadata);
+ }
+ 
+ void Player::SeekTo(int seconds) {
+diff --git a/src/core/player.h b/src/core/player.h
+index 2b981f8..556e7b8 100644
+--- a/src/core/player.h
++++ b/src/core/player.h
+@@ -42,6 +42,7 @@
+ 
+ class Application;
+ class GstEngine;
++class ListenBrainzService;
+ class MediaPlaybackRequest;
+ class Scrobbler;
+ 
+@@ -216,6 +217,7 @@ class Player : public PlayerInterface {
+  private:
+   Application* app_;
+   Scrobbler* lastfm_;
++  ListenBrainzService* listenbrainz_;
+   QSettings settings_;
+ 
+   PlaylistItemPtr current_item_;
+diff --git a/src/internet/core/internetsettingscategory.cpp b/src/internet/core/internetsettingscategory.cpp
+index bfc3c4c..78c2326 100644
+--- a/src/internet/core/internetsettingscategory.cpp
++++ b/src/internet/core/internetsettingscategory.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "internet/digitally/digitallyimportedsettingspage.h"
+ #include "internet/lastfm/lastfmsettingspage.h"
++#include "internet/listenbrainz/listenbrainzsettingspage.h"
+ #include "internet/magnatune/magnatunesettingspage.h"
+ #include "internet/plex/plexsettingspage.h"
+ #include "internet/podcasts/podcastsettingspage.h"
+@@ -54,6 +55,8 @@ InternetSettingsCategory::InternetSettingsCategory(SettingsDialog* dialog)
+ 
+ void InternetSettingsCategory::AddChildren() {
+   AddPage(SettingsDialog::Page_Lastfm, new LastFMSettingsPage(dialog_));
++  AddPage(SettingsDialog::Page_ListenBrainz,
++          new ListenBrainzSettingsPage(dialog_));
+ 
+ #ifdef HAVE_GOOGLE_DRIVE
+   AddPage(SettingsDialog::Page_GoogleDrive,
+diff --git a/src/ui/mainwindow.cpp b/src/ui/mainwindow.cpp
+index b689d82..5cdeebf 100644
+--- a/src/ui/mainwindow.cpp
++++ b/src/ui/mainwindow.cpp
+@@ -74,6 +74,7 @@
+ #include "internet/core/internetview.h"
+ #include "internet/core/internetviewcontainer.h"
+ #include "internet/internetradio/savedradio.h"
++#include "internet/listenbrainz/listenbrainzservice.h"
+ #include "internet/magnatune/magnatuneservice.h"
+ #include "internet/podcasts/podcastservice.h"
+ #include "library/groupbydialog.h"
+@@ -1596,6 +1597,10 @@ void MainWindow::UpdateTrackPosition() {
+           app_->scrobbler()->IsAuthenticated()) {
+         app_->scrobbler()->CacheSong(scrobble_point);
+       }
++      if (app_->listenbrainz()->IsScrobblingEnabled() &&
++          app_->listenbrainz()->IsAuthenticated()) {
++        app_->listenbrainz()->CacheSong(scrobble_point);
++      }
+     }
+   }
+ 
+diff --git a/src/ui/settingsdialog.h b/src/ui/settingsdialog.h
+index d425781..b8dc24a 100644
+--- a/src/ui/settingsdialog.h
++++ b/src/ui/settingsdialog.h
+@@ -81,6 +81,7 @@ class SettingsDialog : public QDialog {
+     // Internet services
+     Page_InternetShow,
+     Page_Lastfm,
++    Page_ListenBrainz,
+     Page_Magnatune,
+     Page_DigitallyImported,
+     Page_Subsonic,
+diff --git a/src/internet/listenbrainz/listenbrainztrack.h b/src/internet/listenbrainz/listenbrainztrack.h
+new file mode 100644
+index 0000000..b91c87b
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainztrack.h
+@@ -0,0 +1,44 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef INTERNET_LISTENBRAINZ_LISTENBRAINZTRACK_H_
++#define INTERNET_LISTENBRAINZ_LISTENBRAINZTRACK_H_
++
++#include <QDateTime>
++#include <QString>
++#include <QtGlobal>
++
++struct ListenBrainzTrack {
++  enum Source {
++    Player,
++    NonPersonalisedBroadcast,
++  };
++
++  QString artist;
++  QString album_artist;
++  QString album;
++  QString title;
++  int track_number = 0;
++  int disc_number = 0;
++  qint64 duration_ms = 0;
++  QDateTime timestamp;
++  Source source = Player;
++
++  bool is_valid() const { return !artist.isEmpty() && !title.isEmpty(); }
++};
++
++#endif  // INTERNET_LISTENBRAINZ_LISTENBRAINZTRACK_H_
+diff --git a/src/internet/listenbrainz/listenbrainzscrobblecache.h b/src/internet/listenbrainz/listenbrainzscrobblecache.h
+new file mode 100644
+index 0000000..c5d9996
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzscrobblecache.h
+@@ -0,0 +1,46 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef INTERNET_LISTENBRAINZ_LISTENBRAINZSCROBBLECACHE_H_
++#define INTERNET_LISTENBRAINZ_LISTENBRAINZSCROBBLECACHE_H_
++
++#include <QList>
++#include <QString>
++
++#include "listenbrainztrack.h"
++
++// Persistent on-disk queue of listens waiting to be submitted to ListenBrainz
++// via /1/submit-listens. Mirrors LastFmScrobbleCache.
++class ListenBrainzScrobbleCache {
++ public:
++  explicit ListenBrainzScrobbleCache(const QString& username);
++
++  void Add(const ListenBrainzTrack& track);
++  QList<ListenBrainzTrack> tracks() const { return tracks_; }
++  bool isEmpty() const { return tracks_.isEmpty(); }
++  void RemoveFirst(int count);
++
++ private:
++  QString FilePath() const;
++  void Load();
++  void Save() const;
++
++  QString username_;
++  QList<ListenBrainzTrack> tracks_;
++};
++
++#endif  // INTERNET_LISTENBRAINZ_LISTENBRAINZSCROBBLECACHE_H_
+diff --git a/src/internet/listenbrainz/listenbrainzscrobblecache.cpp b/src/internet/listenbrainz/listenbrainzscrobblecache.cpp
+new file mode 100644
+index 0000000..b6fc19b
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzscrobblecache.cpp
+@@ -0,0 +1,102 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "listenbrainzscrobblecache.h"
++
++#include <QDir>
++#include <QFile>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++
++#include "core/logging.h"
++#include "core/utilities.h"
++
++ListenBrainzScrobbleCache::ListenBrainzScrobbleCache(const QString& username)
++    : username_(username.isEmpty() ? QStringLiteral("default") : username) {
++  Load();
++}
++
++QString ListenBrainzScrobbleCache::FilePath() const {
++  return Utilities::GetConfigPath(Utilities::Path_Root) +
++         "/listenbrainzscrobblecache_" + username_ + ".json";
++}
++
++void ListenBrainzScrobbleCache::Load() {
++  tracks_.clear();
++  QFile file(FilePath());
++  if (!file.open(QIODevice::ReadOnly)) return;
++
++  const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
++  for (const QJsonValue& value : doc.array()) {
++    const QJsonObject obj = value.toObject();
++    ListenBrainzTrack track;
++    track.artist = obj["artist"].toString();
++    track.album_artist = obj["album_artist"].toString();
++    track.album = obj["album"].toString();
++    track.title = obj["title"].toString();
++    track.track_number = obj["track_number"].toInt();
++    track.disc_number = obj["disc_number"].toInt();
++    track.duration_ms = obj["duration_ms"].toInteger();
++    track.timestamp =
++        QDateTime::fromSecsSinceEpoch(obj["timestamp"].toInteger());
++    track.source =
++        obj["source"].toInt() == ListenBrainzTrack::NonPersonalisedBroadcast
++            ? ListenBrainzTrack::NonPersonalisedBroadcast
++            : ListenBrainzTrack::Player;
++    if (track.is_valid() && track.timestamp.isValid()) {
++      tracks_ << track;
++    }
++  }
++}
++
++void ListenBrainzScrobbleCache::Save() const {
++  QJsonArray array;
++  for (const ListenBrainzTrack& track : tracks_) {
++    QJsonObject obj;
++    obj["artist"] = track.artist;
++    obj["album_artist"] = track.album_artist;
++    obj["album"] = track.album;
++    obj["title"] = track.title;
++    obj["track_number"] = track.track_number;
++    obj["disc_number"] = track.disc_number;
++    obj["duration_ms"] = track.duration_ms;
++    obj["timestamp"] = track.timestamp.toSecsSinceEpoch();
++    obj["source"] = static_cast<int>(track.source);
++    array << obj;
++  }
++
++  const QString path = FilePath();
++  QDir().mkpath(Utilities::GetConfigPath(Utilities::Path_Root));
++  QFile file(path);
++  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++    qLog(Warning) << "Couldn't write ListenBrainz scrobble cache to" << path;
++    return;
++  }
++  file.write(QJsonDocument(array).toJson(QJsonDocument::Compact));
++}
++
++void ListenBrainzScrobbleCache::Add(const ListenBrainzTrack& track) {
++  tracks_ << track;
++  Save();
++}
++
++void ListenBrainzScrobbleCache::RemoveFirst(int count) {
++  tracks_.erase(tracks_.begin(),
++                tracks_.begin() + qMin(count, tracks_.count()));
++  Save();
++}
+diff --git a/src/internet/listenbrainz/listenbrainzservice.h b/src/internet/listenbrainz/listenbrainzservice.h
+new file mode 100644
+index 0000000..f6c564f
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzservice.h
+@@ -0,0 +1,86 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef INTERNET_LISTENBRAINZ_LISTENBRAINZSERVICE_H_
++#define INTERNET_LISTENBRAINZ_LISTENBRAINZSERVICE_H_
++
++#include <QJsonObject>
++#include <QObject>
++#include <QTimer>
++#include <memory>
++
++#include "listenbrainztrack.h"
++
++class Application;
++class NetworkAccessManager;
++class QNetworkReply;
++class Song;
++
++class ListenBrainzService : public QObject {
++  Q_OBJECT
++
++ public:
++  explicit ListenBrainzService(Application* app, QObject* parent = nullptr);
++  ~ListenBrainzService() override;
++
++  static const char* kSettingsGroup;
++
++  void ReloadSettings();
++
++  bool IsAuthenticated() const;
++  bool IsScrobblingEnabled() const { return scrobbling_enabled_; }
++  bool PreferAlbumArtist() const { return prefer_albumartist_; }
++  QString username() const { return username_; }
++
++  void Authenticate(const QString& user_token);
++  void SignOut();
++
++ public slots:
++  void NowPlaying(const Song& song);
++  void CacheSong(int scrobble_point);
++  void Scrobble();
++  void ShowConfig();
++
++ signals:
++  void AuthenticationComplete(bool success, const QString& error_message);
++  void ScrobbleSubmitted();
++  void ScrobbleError(const QString& message);
++
++ private slots:
++  void AuthenticateReplyFinished(QNetworkReply* reply,
++                                 const QString& user_token);
++  void NowPlayingReplyFinished(QNetworkReply* reply);
++  void ScrobbleReplyFinished(QNetworkReply* reply, int submitted_count);
++
++ private:
++  ListenBrainzTrack TrackFromSong(const Song& song) const;
++  QJsonObject BuildTrackMetadata(const ListenBrainzTrack& track) const;
++
++  ListenBrainzTrack last_track_;
++  bool already_cached_to_scrobble_ = false;
++  bool scrobbling_in_flight_ = false;
++  bool scrobbling_enabled_ = false;
++  bool prefer_albumartist_ = false;
++  QString username_;
++  QString user_token_;
++
++  Application* app_;
++  std::unique_ptr<NetworkAccessManager> network_;
++  QTimer retry_timer_;
++};
++
++#endif  // INTERNET_LISTENBRAINZ_LISTENBRAINZSERVICE_H_
+diff --git a/src/internet/listenbrainz/listenbrainzservice.cpp b/src/internet/listenbrainz/listenbrainzservice.cpp
+new file mode 100644
+index 0000000..f6c5a37
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzservice.cpp
+@@ -0,0 +1,333 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "listenbrainzservice.h"
++
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QSettings>
++#include <QUrl>
++
++#include "core/application.h"
++#include "core/logging.h"
++#include "core/network.h"
++#include "core/song.h"
++#include "core/timeconstants.h"
++#include "listenbrainzscrobblecache.h"
++#include "ui/settingsdialog.h"
++#include "version.h"
++
++namespace {
++constexpr char kApiBaseUrl[] = "https://api.listenbrainz.org";
++constexpr int kScrobbleTimeMinSecs = 31;
++constexpr int kMaxScrobblesPerRequest = 50;
++}  // namespace
++
++const char* ListenBrainzService::kSettingsGroup = "ListenBrainz";
++
++ListenBrainzService::ListenBrainzService(Application* app, QObject* parent)
++    : QObject(parent),
++      app_(app),
++      network_(new NetworkAccessManager) {
++  retry_timer_.setSingleShot(true);
++  connect(&retry_timer_, &QTimer::timeout, this,
++          &ListenBrainzService::Scrobble);
++
++  ReloadSettings();
++
++  if (IsAuthenticated() && IsScrobblingEnabled() &&
++      !ListenBrainzScrobbleCache(username_).isEmpty()) {
++    retry_timer_.start(5000);
++  }
++}
++
++ListenBrainzService::~ListenBrainzService() = default;
++
++void ListenBrainzService::ReloadSettings() {
++  QSettings settings;
++  settings.beginGroup(kSettingsGroup);
++  username_ = settings.value("Username").toString();
++  user_token_ = settings.value("UserToken").toString().trimmed();
++  scrobbling_enabled_ = settings.value("ScrobblingEnabled", true).toBool();
++  prefer_albumartist_ = settings.value("PreferAlbumArtist", false).toBool();
++  settings.endGroup();
++}
++
++void ListenBrainzService::ShowConfig() {
++  app_->OpenSettingsDialogAtPage(SettingsDialog::Page_ListenBrainz);
++}
++
++bool ListenBrainzService::IsAuthenticated() const {
++  return !user_token_.isEmpty();
++}
++
++void ListenBrainzService::Authenticate(const QString& user_token) {
++  const QString trimmed = user_token.trimmed();
++  if (trimmed.isEmpty()) {
++    emit AuthenticationComplete(false, tr("User token cannot be empty."));
++    return;
++  }
++
++  QNetworkRequest req(
++      QUrl(QString("%1/1/validate-token").arg(kApiBaseUrl)));
++  req.setRawHeader("Authorization",
++                   QString("Token %1").arg(trimmed).toUtf8());
++
++  QNetworkReply* reply = network_->get(req);
++  connect(reply, &QNetworkReply::finished, this,
++          [this, reply, trimmed]() {
++            AuthenticateReplyFinished(reply, trimmed);
++          });
++}
++
++void ListenBrainzService::AuthenticateReplyFinished(QNetworkReply* reply,
++                                                    const QString& user_token) {
++  reply->deleteLater();
++  if (reply->error() != QNetworkReply::NoError) {
++    emit AuthenticationComplete(false, reply->errorString());
++    return;
++  }
++
++  const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
++  const QJsonObject obj = doc.object();
++  if (!obj.value("valid").toBool(false)) {
++    emit AuthenticationComplete(
++        false, obj.value("message").toString(tr("Invalid ListenBrainz token.")));
++    return;
++  }
++
++  username_ = obj.value("user_name").toString();
++  user_token_ = user_token;
++
++  QSettings settings;
++  settings.beginGroup(kSettingsGroup);
++  settings.setValue("Username", username_);
++  settings.setValue("UserToken", user_token_);
++  settings.endGroup();
++
++  emit AuthenticationComplete(true, QString());
++}
++
++void ListenBrainzService::SignOut() {
++  username_.clear();
++  user_token_.clear();
++
++  QSettings settings;
++  settings.beginGroup(kSettingsGroup);
++  settings.setValue("Username", QString());
++  settings.setValue("UserToken", QString());
++  settings.endGroup();
++}
++
++ListenBrainzTrack ListenBrainzService::TrackFromSong(const Song& song) const {
++  if (song.title() == last_track_.title &&
++      song.artist() == last_track_.artist &&
++      song.album() == last_track_.album) {
++    return last_track_;
++  }
++
++  ListenBrainzTrack track;
++  if (prefer_albumartist_ && !song.albumartist().isEmpty()) {
++    track.artist = song.albumartist();
++  } else {
++    track.artist = song.artist();
++  }
++  track.album_artist = song.albumartist();
++  track.album = song.album();
++  track.title = song.title();
++  track.track_number = song.track();
++  track.disc_number = song.disc();
++  track.duration_ms =
++      song.length_nanosec() > 0 ? song.length_nanosec() / kNsecPerMsec : 0;
++  track.source = (song.filetype() == Song::Type_Stream && song.end_nanosec() == -1)
++                     ? ListenBrainzTrack::NonPersonalisedBroadcast
++                     : ListenBrainzTrack::Player;
++  return track;
++}
++
++QJsonObject ListenBrainzService::BuildTrackMetadata(
++    const ListenBrainzTrack& track) const {
++  QJsonObject metadata;
++  metadata["artist_name"] = track.artist;
++  metadata["track_name"] = track.title;
++  if (!track.album.isEmpty()) {
++    metadata["release_name"] = track.album;
++  }
++
++  QJsonObject additional_info;
++  additional_info["submission_client"] = QStringLiteral("Clementine");
++  additional_info["submission_client_version"] =
++      QStringLiteral(CLEMENTINE_VERSION_DISPLAY);
++  additional_info["media_player"] = QStringLiteral("Clementine");
++  if (track.duration_ms > 0) {
++    additional_info["duration_ms"] = track.duration_ms;
++  }
++  if (track.track_number > 0) {
++    additional_info["tracknumber"] = track.track_number;
++  }
++  if (track.disc_number > 0) {
++    additional_info["discnumber"] = track.disc_number;
++  }
++  metadata["additional_info"] = additional_info;
++  return metadata;
++}
++
++void ListenBrainzService::NowPlaying(const Song& song) {
++  if (!IsAuthenticated() || !IsScrobblingEnabled()) return;
++
++  if (last_track_.is_valid() &&
++      last_track_.source == ListenBrainzTrack::NonPersonalisedBroadcast) {
++    const qint64 duration_secs =
++        last_track_.timestamp.secsTo(QDateTime::currentDateTime());
++    if (duration_secs >= kScrobbleTimeMinSecs) {
++      ListenBrainzTrack finished_track = last_track_;
++      finished_track.duration_ms = duration_secs * 1000;
++      qLog(Info) << "Scrobbling ListenBrainz stream track"
++                 << finished_track.title << "length" << duration_secs;
++      ListenBrainzScrobbleCache(username_).Add(finished_track);
++      Scrobble();
++    }
++  }
++
++  ListenBrainzTrack track = TrackFromSong(song);
++  track.timestamp = QDateTime::currentDateTime();
++  already_cached_to_scrobble_ = false;
++  last_track_ = track;
++
++  if (!track.is_valid()) return;
++
++  QJsonObject item;
++  item["track_metadata"] = BuildTrackMetadata(track);
++
++  QJsonObject body;
++  body["listen_type"] = QStringLiteral("playing_now");
++  body["payload"] = QJsonArray{item};
++
++  QNetworkRequest req(
++      QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
++  req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
++  req.setRawHeader("Authorization",
++                   QString("Token %1").arg(user_token_).toUtf8());
++
++  QNetworkReply* reply =
++      network_->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
++  connect(reply, &QNetworkReply::finished, this,
++          [this, reply]() { NowPlayingReplyFinished(reply); });
++}
++
++void ListenBrainzService::NowPlayingReplyFinished(QNetworkReply* reply) {
++  reply->deleteLater();
++  if (reply->error() != QNetworkReply::NoError) {
++    qLog(Warning) << "ListenBrainz playing_now failed:" << reply->errorString();
++  }
++}
++
++void ListenBrainzService::CacheSong(int scrobble_point) {
++  if (!IsAuthenticated() || !IsScrobblingEnabled()) return;
++  if (!already_cached_to_scrobble_ && scrobble_point &&
++      last_track_.is_valid()) {
++    qLog(Info) << "Caching song for ListenBrainz at" << scrobble_point;
++    ListenBrainzScrobbleCache(username_).Add(last_track_);
++    already_cached_to_scrobble_ = true;
++  }
++}
++
++void ListenBrainzService::Scrobble() {
++  if (!IsAuthenticated() || !IsScrobblingEnabled()) return;
++  if (scrobbling_in_flight_) return;
++
++  ListenBrainzScrobbleCache cache(username_);
++  qLog(Debug) << "There are" << cache.tracks().count()
++              << "tracks in the ListenBrainz cache before submit request.";
++  if (cache.isEmpty()) return;
++
++  const QList<ListenBrainzTrack> tracks = cache.tracks();
++  const int batch_size = qMin(tracks.count(), kMaxScrobblesPerRequest);
++
++  QJsonArray payload;
++  for (int i = 0; i < batch_size; ++i) {
++    const ListenBrainzTrack& track = tracks.at(i);
++    QJsonObject entry;
++    entry["listened_at"] = track.timestamp.toSecsSinceEpoch();
++    entry["track_metadata"] = BuildTrackMetadata(track);
++    payload.append(entry);
++  }
++
++  QJsonObject body;
++  body["listen_type"] =
++      (batch_size == 1) ? QStringLiteral("single") : QStringLiteral("import");
++  body["payload"] = payload;
++
++  QNetworkRequest req(
++      QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
++  req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
++  req.setRawHeader("Authorization",
++                   QString("Token %1").arg(user_token_).toUtf8());
++
++  scrobbling_in_flight_ = true;
++  QNetworkReply* reply =
++      network_->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
++  connect(reply, &QNetworkReply::finished, this,
++          [this, reply, batch_size]() {
++            ScrobbleReplyFinished(reply, batch_size);
++          });
++}
++
++void ListenBrainzService::ScrobbleReplyFinished(QNetworkReply* reply,
++                                                int submitted_count) {
++  reply->deleteLater();
++  scrobbling_in_flight_ = false;
++
++  const int status =
++      reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++
++  if (reply->error() == QNetworkReply::NoError && status == 200) {
++    ListenBrainzScrobbleCache cache(username_);
++    cache.RemoveFirst(submitted_count);
++    emit ScrobbleSubmitted();
++    if (!cache.isEmpty() && !retry_timer_.isActive()) {
++      const int remaining =
++          reply->rawHeader("X-RateLimit-Remaining").toInt();
++      const int reset_in =
++          reply->rawHeader("X-RateLimit-Reset-In").toInt();
++      retry_timer_.start((remaining <= 1 && reset_in > 0) ? reset_in * 1000
++                                                          : 1100);
++    }
++    return;
++  }
++
++  if (status == 401) {
++    qLog(Warning) << "ListenBrainz authentication failed (HTTP 401).";
++    emit ScrobbleError(tr("ListenBrainz token is invalid or unauthorized."));
++    return;
++  }
++
++  if (status == 429) {
++    const int reset_in = reply->rawHeader("X-RateLimit-Reset-In").toInt();
++    if (!retry_timer_.isActive()) {
++      retry_timer_.start((reset_in > 0 ? reset_in : 5) * 1000);
++    }
++    return;
++  }
++
++  qLog(Warning) << "ListenBrainz scrobble failed (" << status
++                << "):" << reply->errorString() << reply->readAll();
++  emit ScrobbleError(reply->errorString());
++}
+diff --git a/src/internet/listenbrainz/listenbrainzsettingspage.h b/src/internet/listenbrainz/listenbrainzsettingspage.h
+new file mode 100644
+index 0000000..c5d87e5
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzsettingspage.h
+@@ -0,0 +1,49 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#ifndef INTERNET_LISTENBRAINZ_LISTENBRAINZSETTINGSPAGE_H_
++#define INTERNET_LISTENBRAINZ_LISTENBRAINZSETTINGSPAGE_H_
++
++#include "ui/settingspage.h"
++
++class ListenBrainzService;
++class Ui_ListenBrainzSettingsPage;
++
++class ListenBrainzSettingsPage : public SettingsPage {
++  Q_OBJECT
++
++ public:
++  explicit ListenBrainzSettingsPage(SettingsDialog* dialog);
++  ~ListenBrainzSettingsPage() override;
++
++  void Load() override;
++  void Save() override;
++
++ private slots:
++  void Login();
++  void AuthenticationComplete(bool success, const QString& error_message);
++  void Logout();
++
++ private:
++  void RefreshControls(bool authenticated);
++
++  ListenBrainzService* service_;
++  Ui_ListenBrainzSettingsPage* ui_;
++  bool waiting_for_auth_ = false;
++};
++
++#endif  // INTERNET_LISTENBRAINZ_LISTENBRAINZSETTINGSPAGE_H_
+diff --git a/src/internet/listenbrainz/listenbrainzsettingspage.cpp b/src/internet/listenbrainz/listenbrainzsettingspage.cpp
+new file mode 100644
+index 0000000..f9f3b89
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzsettingspage.cpp
+@@ -0,0 +1,102 @@
++/* This file is part of Clementine.
++   Copyright 2026, Clementine contributors
++
++   Clementine is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   Clementine is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with Clementine.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#include "listenbrainzsettingspage.h"
++
++#include <QMessageBox>
++#include <QSettings>
++
++#include "core/application.h"
++#include "listenbrainzservice.h"
++#include "ui/iconloader.h"
++#include "ui_listenbrainzsettingspage.h"
++
++ListenBrainzSettingsPage::ListenBrainzSettingsPage(SettingsDialog* dialog)
++    : SettingsPage(dialog),
++      service_(dialog->app()->listenbrainz()),
++      ui_(new Ui_ListenBrainzSettingsPage) {
++  ui_->setupUi(this);
++  setWindowIcon(IconLoader::Load("musicbrainz", IconLoader::Provider));
++
++  connect(service_, &ListenBrainzService::AuthenticationComplete, this,
++          &ListenBrainzSettingsPage::AuthenticationComplete);
++  connect(ui_->login_state, &LoginStateWidget::LogoutClicked, this,
++          &ListenBrainzSettingsPage::Logout);
++  connect(ui_->login_state, &LoginStateWidget::LoginClicked, this,
++          &ListenBrainzSettingsPage::Login);
++  connect(ui_->login, &QPushButton::clicked, this,
++          &ListenBrainzSettingsPage::Login);
++
++  ui_->login_state->AddCredentialField(ui_->token);
++  ui_->login_state->AddCredentialGroup(ui_->login_container);
++
++  resize(sizeHint());
++}
++
++ListenBrainzSettingsPage::~ListenBrainzSettingsPage() { delete ui_; }
++
++void ListenBrainzSettingsPage::Login() {
++  waiting_for_auth_ = true;
++  ui_->login_state->SetLoggedIn(LoginStateWidget::LoginInProgress);
++  service_->Authenticate(ui_->token->text());
++}
++
++void ListenBrainzSettingsPage::AuthenticationComplete(
++    bool success, const QString& error_message) {
++  if (!waiting_for_auth_) return;
++  waiting_for_auth_ = false;
++
++  if (success) {
++    Save();
++  } else {
++    QMessageBox::warning(
++        this, tr("Authentication failed"),
++        error_message.isEmpty()
++            ? tr("Could not validate ListenBrainz user token.")
++            : error_message);
++  }
++
++  RefreshControls(success);
++}
++
++void ListenBrainzSettingsPage::Load() {
++  ui_->scrobble->setChecked(service_->IsScrobblingEnabled());
++  ui_->prefer_albumartist->setChecked(service_->PreferAlbumArtist());
++  RefreshControls(service_->IsAuthenticated());
++}
++
++void ListenBrainzSettingsPage::Save() {
++  QSettings s;
++  s.beginGroup(ListenBrainzService::kSettingsGroup);
++  s.setValue("ScrobblingEnabled", ui_->scrobble->isChecked());
++  s.setValue("PreferAlbumArtist", ui_->prefer_albumartist->isChecked());
++  s.endGroup();
++
++  service_->ReloadSettings();
++}
++
++void ListenBrainzSettingsPage::Logout() {
++  ui_->token->clear();
++  RefreshControls(false);
++  service_->SignOut();
++}
++
++void ListenBrainzSettingsPage::RefreshControls(bool authenticated) {
++  ui_->login_state->SetLoggedIn(
++      authenticated ? LoginStateWidget::LoggedIn : LoginStateWidget::LoggedOut,
++      service_->username());
++}
+diff --git a/src/internet/listenbrainz/listenbrainzsettingspage.ui b/src/internet/listenbrainz/listenbrainzsettingspage.ui
+new file mode 100644
+index 0000000..8652c34
+--- /dev/null
++++ b/src/internet/listenbrainz/listenbrainzsettingspage.ui
+@@ -0,0 +1,133 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<ui version="4.0">
++ <class>ListenBrainzSettingsPage</class>
++ <widget class="QWidget" name="ListenBrainzSettingsPage">
++  <property name="geometry">
++   <rect>
++    <x>0</x>
++    <y>0</y>
++    <width>520</width>
++    <height>400</height>
++   </rect>
++  </property>
++  <property name="windowTitle">
++   <string>ListenBrainz</string>
++  </property>
++  <layout class="QVBoxLayout" name="verticalLayout_2">
++   <item>
++    <widget class="LoginStateWidget" name="login_state" native="true"/>
++   </item>
++   <item>
++    <widget class="QWidget" name="login_container" native="true">
++     <layout class="QVBoxLayout" name="verticalLayout_3">
++      <property name="leftMargin">
++       <number>28</number>
++      </property>
++      <property name="topMargin">
++       <number>0</number>
++      </property>
++      <property name="bottomMargin">
++       <number>0</number>
++      </property>
++      <item>
++       <layout class="QHBoxLayout" name="horizontalLayout_2">
++        <item>
++         <widget class="QLabel" name="label_token">
++          <property name="text">
++           <string>User token:</string>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QLineEdit" name="token">
++          <property name="echoMode">
++           <enum>QLineEdit::Password</enum>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QPushButton" name="login">
++          <property name="text">
++           <string>Login</string>
++          </property>
++         </widget>
++        </item>
++       </layout>
++      </item>
++      <item>
++       <widget class="QLabel" name="label_help">
++        <property name="text">
++         <string>Copy your user token from your &lt;a href=&quot;https://listenbrainz.org/settings/&quot;&gt;ListenBrainz settings&lt;/a&gt; and click Login.</string>
++        </property>
++        <property name="openExternalLinks">
++         <bool>true</bool>
++        </property>
++        <property name="wordWrap">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++     </layout>
++    </widget>
++   </item>
++   <item>
++    <widget class="QGroupBox" name="groupBox_2">
++     <property name="title">
++      <string>Preferences</string>
++     </property>
++     <layout class="QVBoxLayout" name="verticalLayout">
++      <item>
++       <widget class="QCheckBox" name="scrobble">
++        <property name="text">
++         <string>Scrobble tracks that I listen to</string>
++        </property>
++        <property name="checked">
++         <bool>true</bool>
++        </property>
++       </widget>
++      </item>
++      <item>
++       <widget class="QCheckBox" name="prefer_albumartist">
++        <property name="text">
++         <string>Use Album Artist tag when available</string>
++        </property>
++       </widget>
++      </item>
++     </layout>
++    </widget>
++   </item>
++   <item>
++    <spacer name="verticalSpacer">
++     <property name="orientation">
++      <enum>Qt::Vertical</enum>
++     </property>
++     <property name="sizeType">
++      <enum>QSizePolicy::MinimumExpanding</enum>
++     </property>
++     <property name="sizeHint" stdset="0">
++      <size>
++       <width>20</width>
++       <height>40</height>
++      </size>
++     </property>
++    </spacer>
++   </item>
++  </layout>
++ </widget>
++ <customwidgets>
++  <customwidget>
++   <class>LoginStateWidget</class>
++   <extends>QWidget</extends>
++   <header>widgets/loginstatewidget.h</header>
++   <container>1</container>
++  </customwidget>
++ </customwidgets>
++ <tabstops>
++  <tabstop>token</tabstop>
++  <tabstop>login</tabstop>
++  <tabstop>scrobble</tabstop>
++  <tabstop>prefer_albumartist</tabstop>
++ </tabstops>
++ <resources/>
++ <connections/>
++</ui>
