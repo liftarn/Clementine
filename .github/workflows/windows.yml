@@ -1,0 +1,184 @@
+name: Windows Installer
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build_windows:
+    name: Build Windows Installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 250M
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          $nsisDir = "${env:ProgramFiles(x86)}\NSIS"
+          if (-not (Test-Path "$nsisDir\makensis.exe")) {
+            throw "makensis.exe not found under $nsisDir after choco install"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+
+      - name: Set up MSYS2 (clang64)
+        uses: msys2/setup-msys2@v2.34.0
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            base-devel
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-ccache
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-ntldd
+            mingw-w64-clang-x86_64-uasm
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-qt6-base
+            mingw-w64-clang-x86_64-qt6-5compat
+            mingw-w64-clang-x86_64-qt6-tools
+            mingw-w64-clang-x86_64-qt6-svg
+            mingw-w64-clang-x86_64-taglib
+            mingw-w64-clang-x86_64-boost
+            mingw-w64-clang-x86_64-protobuf
+            mingw-w64-clang-x86_64-sqlite3
+            mingw-w64-clang-x86_64-glew
+            mingw-w64-clang-x86_64-fftw
+            mingw-w64-clang-x86_64-chromaprint
+            mingw-w64-clang-x86_64-libcdio
+            mingw-w64-clang-x86_64-sparsehash
+            mingw-w64-clang-x86_64-gettext
+            mingw-w64-clang-x86_64-gstreamer
+            mingw-w64-clang-x86_64-gst-plugins-base
+            mingw-w64-clang-x86_64-gst-plugins-good
+            mingw-w64-clang-x86_64-gst-plugins-bad
+            mingw-w64-clang-x86_64-gst-plugins-ugly
+            mingw-w64-clang-x86_64-gst-libav
+
+      - name: git hackery
+        run: git config --global --add safe.directory "$(cygpath -u "$GITHUB_WORKSPACE")"
+
+      - name: Download projectM presets
+        run: |
+          PRESETS_SHA=0180df21f5e0bd39b9060cc5de420ed2f1f9e509
+          git init -q 3rdparty/libprojectm/presets-cream
+          git -C 3rdparty/libprojectm/presets-cream fetch -q --depth=1 \
+            https://github.com/projectM-visualizer/presets-cream-of-the-crop.git \
+            "$PRESETS_SHA"
+          git -C 3rdparty/libprojectm/presets-cream checkout -q FETCH_HEAD
+          rm -rf 3rdparty/libprojectm/presets-cream/.git
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ github.workspace }}\.ccache
+          key: ccache-windows-${{ github.sha }}
+          restore-keys: ccache-windows-
+
+      - name: Configure
+        working-directory: bin
+        run: cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        working-directory: bin
+        run: cmake --build .
+
+      - name: Copy build outputs
+        working-directory: dist/windows
+        run: cp ../../bin/*.exe ../../bin/projectm-presets.rcc .
+
+      - name: Copy Qt plugin DLLs
+        working-directory: dist/windows
+        run: |
+          set -e
+          mkdir -p platforms sqldrivers styles imageformats tls
+          cp /clang64/share/qt6/plugins/platforms/qwindows.dll platforms/
+          cp /clang64/share/qt6/plugins/sqldrivers/qsqlite.dll sqldrivers/
+          cp /clang64/share/qt6/plugins/styles/qmodernwindowsstyle.dll styles/
+          cp /clang64/share/qt6/plugins/imageformats/qgif.dll \
+             /clang64/share/qt6/plugins/imageformats/qjpeg.dll \
+             /clang64/share/qt6/plugins/imageformats/qsvg.dll \
+             imageformats/
+          cp /clang64/share/qt6/plugins/tls/qschannelbackend.dll tls/
+
+      - name: Copy GIO modules
+        working-directory: dist/windows
+        run: |
+          mkdir -p gio-modules
+          cp /clang64/lib/gio/modules/libgiognutls.dll gio-modules/ || true
+
+      - name: Copy GStreamer plugins
+        working-directory: dist/windows
+        run: |
+          mkdir -p gstreamer-plugins
+          cp /clang64/lib/gstreamer-1.0/*.dll gstreamer-plugins/
+          for plugin in amfcodec d3d11 d3d12 nvcodec qsv; do
+            rm -f gstreamer-plugins/libgst${plugin}.dll
+          done
+
+      - name: Collect runtime DLL dependencies
+        working-directory: dist/windows
+        run: |
+          set -e
+          : > raw_deps.txt
+          for dll in *.exe platforms/*.dll sqldrivers/*.dll styles/*.dll imageformats/*.dll \
+              tls/*.dll gio-modules/*.dll gstreamer-plugins/*.dll; do
+            [ -e "$dll" ] || continue
+            ntldd -R "$dll" >> raw_deps.txt 2>&1 || true
+          done
+          grep '=>' raw_deps.txt | awk '{print $3}' \
+            | grep -i 'clang64[\\/]bin[\\/]' \
+            | sed 's/^.*[\\/]//' \
+            | sort -u > mingw_deps.txt || true
+          while IFS= read -r name; do
+            cp -n "/clang64/bin/$name" .
+          done < mingw_deps.txt
+          rm -f raw_deps.txt mingw_deps.txt
+
+      - name: Write the uninstaller
+        shell: pwsh
+        working-directory: dist/windows
+        run: |
+          makensis /DUNINSTALLER_ONLY clementine.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Process -Wait -FilePath .\WriteUninstaller.exe
+          if (-not (Test-Path Uninstall.exe)) {
+            throw "WriteUninstaller.exe didn't write Uninstall.exe"
+          }
+          Remove-Item WriteUninstaller.exe
+
+      - name: Build Windows installer
+        shell: pwsh
+        working-directory: dist/windows
+        run: makensis /DPREBUILT_UNINSTALLER clementine.nsi
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-installer
+          path: dist/windows/ClementineSetup*.exe
+
+      - name: Save ccache
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ github.workspace }}\.ccache
+          key: ccache-windows-${{ github.sha }}
+          
