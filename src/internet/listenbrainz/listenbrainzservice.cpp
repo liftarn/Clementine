@@ -43,9 +43,7 @@ constexpr int kMaxScrobblesPerRequest = 50;
 const char* ListenBrainzService::kSettingsGroup = "ListenBrainz";
 
 ListenBrainzService::ListenBrainzService(Application* app, QObject* parent)
-    : QObject(parent),
-      app_(app),
-      network_(new NetworkAccessManager) {
+    : QObject(parent), app_(app), network_(new NetworkAccessManager) {
   retry_timer_.setSingleShot(true);
   connect(&retry_timer_, &QTimer::timeout, this,
           &ListenBrainzService::Scrobble);
@@ -85,16 +83,13 @@ void ListenBrainzService::Authenticate(const QString& user_token) {
     return;
   }
 
-  QNetworkRequest req(
-      QUrl(QString("%1/1/validate-token").arg(kApiBaseUrl)));
-  req.setRawHeader("Authorization",
-                   QString("Token %1").arg(trimmed).toUtf8());
+  QNetworkRequest req(QUrl(QString("%1/1/validate-token").arg(kApiBaseUrl)));
+  req.setRawHeader("Authorization", QString("Token %1").arg(trimmed).toUtf8());
 
   QNetworkReply* reply = network_->get(req);
-  connect(reply, &QNetworkReply::finished, this,
-          [this, reply, trimmed]() {
-            AuthenticateReplyFinished(reply, trimmed);
-          });
+  connect(reply, &QNetworkReply::finished, this, [this, reply, trimmed]() {
+    AuthenticateReplyFinished(reply, trimmed);
+  });
 }
 
 void ListenBrainzService::AuthenticateReplyFinished(QNetworkReply* reply,
@@ -108,8 +103,8 @@ void ListenBrainzService::AuthenticateReplyFinished(QNetworkReply* reply,
   const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
   const QJsonObject obj = doc.object();
   if (!obj.value("valid").toBool(false)) {
-    emit AuthenticationComplete(
-        false, obj.value("message").toString(tr("Invalid ListenBrainz token.")));
+    emit AuthenticationComplete(false, obj.value("message").toString(
+                                           tr("Invalid ListenBrainz token.")));
     return;
   }
 
@@ -156,9 +151,10 @@ ListenBrainzTrack ListenBrainzService::TrackFromSong(const Song& song) const {
   track.disc_number = song.disc();
   track.duration_ms =
       song.length_nanosec() > 0 ? song.length_nanosec() / kNsecPerMsec : 0;
-  track.source = (song.filetype() == Song::Type_Stream && song.end_nanosec() == -1)
-                     ? ListenBrainzTrack::NonPersonalisedBroadcast
-                     : ListenBrainzTrack::Player;
+  track.source =
+      (song.filetype() == Song::Type_Stream && song.end_nanosec() == -1)
+          ? ListenBrainzTrack::NonPersonalisedBroadcast
+          : ListenBrainzTrack::Player;
   return track;
 }
 
@@ -220,8 +216,7 @@ void ListenBrainzService::NowPlaying(const Song& song) {
   body["listen_type"] = QStringLiteral("playing_now");
   body["payload"] = QJsonArray{item};
 
-  QNetworkRequest req(
-      QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
+  QNetworkRequest req(QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
   req.setRawHeader("Authorization",
                    QString("Token %1").arg(user_token_).toUtf8());
@@ -275,8 +270,7 @@ void ListenBrainzService::Scrobble() {
       (batch_size == 1) ? QStringLiteral("single") : QStringLiteral("import");
   body["payload"] = payload;
 
-  QNetworkRequest req(
-      QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
+  QNetworkRequest req(QUrl(QString("%1/1/submit-listens").arg(kApiBaseUrl)));
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
   req.setRawHeader("Authorization",
                    QString("Token %1").arg(user_token_).toUtf8());
@@ -284,10 +278,9 @@ void ListenBrainzService::Scrobble() {
   scrobbling_in_flight_ = true;
   QNetworkReply* reply =
       network_->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-  connect(reply, &QNetworkReply::finished, this,
-          [this, reply, batch_size]() {
-            ScrobbleReplyFinished(reply, batch_size);
-          });
+  connect(reply, &QNetworkReply::finished, this, [this, reply, batch_size]() {
+    ScrobbleReplyFinished(reply, batch_size);
+  });
 }
 
 void ListenBrainzService::ScrobbleReplyFinished(QNetworkReply* reply,
@@ -303,10 +296,8 @@ void ListenBrainzService::ScrobbleReplyFinished(QNetworkReply* reply,
     cache.RemoveFirst(submitted_count);
     emit ScrobbleSubmitted();
     if (!cache.isEmpty() && !retry_timer_.isActive()) {
-      const int remaining =
-          reply->rawHeader("X-RateLimit-Remaining").toInt();
-      const int reset_in =
-          reply->rawHeader("X-RateLimit-Reset-In").toInt();
+      const int remaining = reply->rawHeader("X-RateLimit-Remaining").toInt();
+      const int reset_in = reply->rawHeader("X-RateLimit-Reset-In").toInt();
       retry_timer_.start((remaining <= 1 && reset_in > 0) ? reset_in * 1000
                                                           : 1100);
     }

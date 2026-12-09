@@ -63,11 +63,10 @@ void ListenBrainzSettingsPage::AuthenticationComplete(
   if (success) {
     Save();
   } else {
-    QMessageBox::warning(
-        this, tr("Authentication failed"),
-        error_message.isEmpty()
-            ? tr("Could not validate ListenBrainz user token.")
-            : error_message);
+    QMessageBox::warning(this, tr("Authentication failed"),
+                         error_message.isEmpty()
+                             ? tr("Could not validate ListenBrainz user token.")
+                             : error_message);
   }
 
   RefreshControls(success);
